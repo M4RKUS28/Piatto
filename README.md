@@ -1,177 +1,211 @@
 # Piatto — AI-Powered Recipe & Cooking Assistant
 
-<img src="frontend/public/logo_idea_2_no_bg.png" width="260" />
+<img src="frontend/public/logo_idea_2_no_bg.png" width="220" />
 
-> **From Chaos to Culinary Excellence**  
-> Built for the **Google Cloud Run Hackathon 2025**
+> **From Chaos to Culinary Excellence**
 
-**[Live Demo](https://piatto-cooks.de)** | **[Documentation](#documentation)** | **[Architecture](#architecture)**
-
-   
-## 🥘 Overview
-
-Cooking can be chaotic — from figuring out what to make to juggling timers and ingredients. **Piatto** is your **AI-powered culinary assistant**, transforming that chaos into creativity.
-
-With Piatto, you can:
-- 🍅 **Generate personalized recipes** from your available ingredients  
-- 🥄 **Get real-time, step-by-step cooking guidance**  
-- 🗣️ **Ask contextual cooking questions** (hands-free with voice)  
-- ⏱️ **Automate timers and measurements**, all in one interface  
-
-Built for the **Google Cloud Run Hackathon**, Piatto demonstrates:
-- Scalable **serverless architecture**  
-- **Multi-agent AI orchestration** with **Google ADK**  
-- **Global edge delivery** for lightning-fast performance  
+Piatto is a fullstack, self-hosted AI cooking assistant. Tell it what you have or what you feel like eating — it generates personalized recipes, produces step-by-step cooking instructions, and creates food images, all powered by a multi-agent AI pipeline built on Google ADK + Gemini 2.5 Flash.
 
 ---
-   
 
 ## Features
 
-### 🧩 Core Functionality
-
-- **AI Recipe Generation** — Create recipes from ingredients (text or image input)  
-- **Image Analysis** — Upload photos; let AI identify ingredients & suggest dishes  
-- **Interactive Cooking Chat** — Get substitutions, troubleshoot mistakes, and more  
-- **Step-by-Step Instructions** — Context-aware cooking with automated timers  
-- **Recipe Library** — Save, organize, and share your favorites  
-- **Multilingual Support** — i18next-powered (English & German)  
-- **Voice Assistant** — Hands-free cooking with optional voice commands  
-
-### ⚙️ Technical Highlights
-
-- **Serverless Auto-Scaling** with Google Cloud Run  
-- **Multi-Agent AI** powered by **Google ADK**  
-- **Global Edge Delivery** via Cloud CDN (150+ PoPs)  
-- **Secure & Scalable**: VPC, Cloud SQL, OAuth 2.0, managed SSL  
-- **Automated CI/CD** with GitHub Actions & Artifact Registry  
+- **AI Recipe Generation** — Describe a dish or list your ingredients; the recipe agent returns multiple tailored recipes
+- **Step-by-Step Instructions** — A dedicated instruction agent builds a full cooking guide with timers per step
+- **Recipe Images** — An image agent generates a photo for each recipe in the background
+- **Interactive Cooking Chat** — Ask follow-up questions (substitutions, techniques, timing) mid-cook
+- **Recipe Library** — Save and organise recipes into custom collections
+- **Voice Assistant** — Hands-free interaction via Gemini Live API
+- **Multilingual** — i18next (English & German)
 
 ---
 
-## 🧱 Tech Stack
+## Tech Stack
 
-### 🖥️ Frontend
-
-- **React 19** (Hooks & Functional Components)  
-- **Vite 7** for ultra-fast builds  
-- **Tailwind CSS 4** + custom theme tokens  
-- **React Router 6** (protected routes)  
-- **i18next** for localization  
-- **Axios** (cookie-based auth)  
-- **Framer Motion** & **Lottie** for animations  
-
-### ⚡ Backend
-
-- **FastAPI** with `async/await`  
-- **Uvicorn** ASGI server  
-- **SQLAlchemy 2.0** async ORM (`aiomysql` + SQLite fallback)  
-- **Pydantic v2**, **Authlib**, **JWT**, **bcrypt**  
-- **APScheduler** for background tasks  
-
-### 🤖 AI & Agents
-
-- **Google ADK v1.16.0** with **Gemini 2.5 Flash** foundation model  
-- **Multi-Agent Architecture**:
-  - 🖼️ *Image Analyzer* — Ingredient recognition  
-  - 🍽️ *Recipe Agent* — Personalized recipe generation  
-  - 📋 *Instruction Agent* — Step-by-step cooking guide  
-  - 🎨 *Image Agent* — Visual content for recipes  
-  - 💬 *Chat Agent* — Conversational Q&A  
-- **Multi-modal inputs:** Text + Image  
-- **Structured outputs:** Pydantic schema validation  
-
----
-
-## ☁️ Cloud Infrastructure
-
-**Google Cloud Platform Components**
-- **Cloud Run** — Serverless containers for frontend & backend  
-- **Cloud SQL (MySQL)** — Managed database with VPC connector  
-- **Cloud Storage** — Media + static assets  
-- **Cloud CDN** — 150+ PoPs for global caching  
-- **Load Balancer + Managed SSL** — Secure HTTPS endpoints  
-- **Artifact Registry** — Image hosting  
-- **Secret Manager** — Encrypted credential storage  
-
----
-
-## 🔄 DevOps & CI/CD
-
-- **Docker** multi-stage builds (Uvicorn + Nginx)  
-- **GitHub Actions** — Build, test, deploy pipelines  
-- **Automated Deployments** to Cloud Run  
-- **ESLint 9** for linting & code quality  
-- **Managed SSL Certificates** for secure HTTPS  
+| Layer | Technology |
+|---|---|
+| **Frontend** | React 19, Vite 7, Tailwind CSS 4, React Router 6, Axios, Framer Motion, Lottie |
+| **Backend** | FastAPI, Uvicorn, SQLAlchemy 2.0 async, aiomysql, Pydantic v2, Authlib, JWT |
+| **AI / Agents** | Google ADK, Gemini 2.5 Flash — Recipe · Instruction · Image · Chat · Image-Analyser agents |
+| **Database** | MySQL 8.4 |
+| **Object Storage** | MinIO (S3-compatible) — private bucket + public bucket, accessed via boto3 |
+| **Reverse Proxy** | nginx 1.27 — rate limiting (global / auth / upload / polling zones), bot blocking, SPA fallback |
+| **Container** | Docker, Docker Compose |
+| **CI/CD** | GitHub Actions → DockerHub; Watchtower for zero-downtime auto-updates |
 
 ---
 
 ## Architecture
 
-### High Level Overview
+```
+Browser
+  │
+  ▼
+nginx (port 80)
+  ├─ /api/*       → FastAPI backend (port 8080)
+  ├─ /assets/*    → static files (immutable cache)
+  └─ /*           → React SPA (index.html fallback)
 
-```text
-[Client]
-  ↓
-[Global HTTPS Load Balancer]
-  ↳ /api/*        → Cloud Run (FastAPI) → Cloud SQL + Cloud Storage
-  ↳ /assets/*     → Cloud CDN → Cloud Storage
-  ↳ /* (SPA)      → Cloud CDN → Cloud Run (Nginx)
+FastAPI
+  ├─ MySQL 8.4    – users, recipes, collections, instruction steps
+  ├─ MinIO        – piatto-bucket (private) · piatto-public (public-read)
+  └─ Google ADK   – multi-agent pipeline (Gemini 2.5 Flash)
 ```
 
-**Caching Strategy**
+### Multi-Agent Pipeline
 
-- `/assets/*`: Cache-Control: `public, max-age=31536000, immutable`  
-- `/index.html`: Cache-Control: `no-cache`  
-- SPA routes: Nginx fallback with `try_files /index.html`  
-
----
-
-## 🚀 Getting Started
-
-- [Run the project locally](https://github.com/M4RKUS28/Piatto/wiki/Run-the-project-locally)
-
-## 🧾 API Reference
-
-- [Interactive API docs](https://piatto-cooks.de/api/docs)
-
-
-## 🏆 Hackathon Highlights
-
-**Category:** AI Agents (Google Cloud Run Hackathon 2025)
-
-### Achievements
-
-- 🚀 **Serverless at Scale:** Auto-scaling from 0→∞ with Cloud Run  
-- 🧠 **Multi-Modal AI:** Text + image with Gemini 2.5 Flash  
-- 🌎 **Global Delivery:** CDN-backed 150+ PoPs  
-- 🔒 **Secure by Design:** OAuth 2.0, Secret Manager, VPC  
-- ⚡ **DevOps Excellence:** Automated CI/CD pipelines  
-- 💸 **Cost-Efficient:** Pay-per-use serverless model  
+```
+User prompt
+  │
+  ▼
+Recipe Agent  ──► saves recipes to DB
+  │
+  ├─► Image Agent (per recipe, parallel)
+  │     └─► upload to private bucket ──► copy to public bucket ──► store URL in DB
+  │
+  └─► Instruction Agent (per recipe, background)
+        └─► saves step-by-step guide + timers to DB
+```
 
 ---
 
-## 👩‍🍳 Team
+## Running Locally
 
-Built with passion by a team dedicated to making cooking **accessible, enjoyable, and intelligent**.
+### Prerequisites
+
+- Docker & Docker Compose v2
+- A Gemini API key ([aistudio.google.com](https://aistudio.google.com))
+
+### 1 — Configure environment
+
+```bash
+cp .env.example .env
+```
+
+Minimum required values in `.env`:
+
+```dotenv
+# Database
+DB_ROOT_PASSWORD=change_me
+DB_PASSWORD=change_me_db
+
+# MinIO
+MINIO_ROOT_PASSWORD=change_me_minio
+
+# FastAPI
+SECRET_KEY=at_least_32_random_characters
+SESSION_SECRET_KEY=at_least_32_random_characters
+
+# AI
+GEMINI_API_KEY=your_gemini_api_key
+```
+
+### 2 — Build & start
+
+```bash
+docker compose up --build
+```
+
+| Service | URL |
+|---|---|
+| App (nginx) | http://localhost |
+| API docs | http://localhost/api/docs |
+| MinIO console | http://localhost:9001 |
+
+### 3 — Stop
+
+```bash
+docker compose down        # keep volumes
+docker compose down -v     # also delete DB + storage volumes
+```
 
 ---
 
-## 📜 License
+## Production Deployment
 
-This project was developed for the **Google Cloud Run Hackathon 2025**.  
-© 2025 Piatto Team. All rights reserved.
+The production stack pulls pre-built images from DockerHub and uses Watchtower for automatic updates.
+
+### 1 — Set up the server
+
+```bash
+# Install Docker
+curl -fsSL https://get.docker.com | sh
+
+# Clone the repo (only compose files + nginx config needed)
+git clone https://github.com/M4RKUS28/Piatto.git
+cd Piatto
+git checkout self_hosted
+cp .env.example .env
+# Fill in .env with production values (SECURE_COOKIE=true, real domain, etc.)
+```
+
+### 2 — Start production stack
+
+```bash
+docker compose -f docker-compose.prod.yaml up -d
+```
+
+Watchtower polls DockerHub every 5 minutes and performs a rolling restart whenever a new image is pushed.
+
+### 3 — CI/CD
+
+Pushing to the `self_hosted` branch triggers the GitHub Actions workflow:
+
+1. Builds `backend` + `frontend` Docker images
+2. Pushes them to DockerHub as `<user>/piatto-backend:latest` / `piatto-frontend:latest`
+3. Watchtower on the server detects the new tags and restarts the affected containers automatically
+
+Required GitHub secrets: `DOCKERHUB_USERNAME`, `DOCKERHUB_TOKEN`.
 
 ---
 
-## 🙏 Acknowledgments
+## Environment Variables
 
-- **Google Cloud Platform** — Serverless infrastructure  
-- **Google ADK** — Multi-agent orchestration  
-- **Gemini 2.5 Flash** — Foundation model  
-- **Cloud Run Hackathon** — For the inspiration & opportunity  
+See [.env.example](.env.example) for the full reference with inline comments.
+
+| Variable | Description | Default |
+|---|---|---|
+| `GEMINI_API_KEY` | Google AI API key — required for all AI features | — |
+| `DB_HOST` | MySQL hostname | `db` |
+| `MINIO_ENDPOINT` | Internal MinIO address (Docker network) | `minio:9000` |
+| `MINIO_PUBLIC_URL` | Browser-accessible MinIO URL | `http://localhost:9000` |
+| `MINIO_BUCKET_NAME` | Private bucket | `piatto-bucket` |
+| `MINIO_PUBLIC_BUCKET_NAME` | Public-read bucket | `piatto-public` |
+| `SECURE_COOKIE` | Set `true` in production (HTTPS) | `false` |
+| `DOCKERHUB_USERNAME` | DockerHub account for image pull/push | — |
 
 ---
 
-### 🍽️ Ready to Cook Smarter?
+## Project Structure
 
-👉 [Try Piatto Live](https://piattocooks.de)
+```
+Piatto/
+├── backend/
+│   ├── src/
+│   │   ├── api/routers/        # HTTP endpoints
+│   │   ├── agents/             # Google ADK agent definitions
+│   │   ├── services/           # Business logic & agent orchestration
+│   │   ├── db/                 # SQLAlchemy models, CRUD, MinIO session
+│   │   └── core/               # Lifespan, config, middleware
+│   └── Dockerfile
+├── frontend/
+│   ├── src/
+│   └── Dockerfile              # multi-stage: node build → nginx serve
+├── nginx/
+│   └── nginx.conf              # reverse proxy, rate limiting, bot blocking
+├── docker-compose.yaml         # local dev  – builds from source
+├── docker-compose.prod.yaml    # production – pulls from DockerHub + Watchtower
+└── .env.example
+```
+
+---
+
+## API Reference
+
+Interactive Swagger UI is available at `/api/docs` when the backend is running.
+
+---
+
+## License
+
+© 2025 Piatto. All rights reserved.
