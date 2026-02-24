@@ -2,20 +2,18 @@
 import os
 import tempfile
 from fastapi import APIRouter, Depends, UploadFile, File, HTTPException, Form
+from fastapi.responses import RedirectResponse
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ...db.bucket_session import get_bucket_session, get_public_bucket_session, BucketSession
 from ...db.crud.bucket_base_repo import (
     upload_file, make_file_public, generate_signed_get_url,
     generate_signed_put_url, delete_file, file_exists, list_files, verify_user_access,
+    get_file_info,
 )
 from ...db.database import get_db
 from ...utils.auth import get_read_write_user_id, get_read_only_user_id
-from ...db.crud.bucket_base_repo import get_file_info
 from ...db.crud import recipe_crud
-
-from fastapi.responses import Response
-from ...db.crud.bucket_base_repo import get_file, get_file_info
 
 
 router = APIRouter(prefix="/files", tags=["files"])
@@ -111,28 +109,18 @@ async def upload_public(
 
 
 @router.get("/serve/{key:path}")
-async def serve_file(key: str,
-        sess: BucketSession = Depends(get_bucket_session),
-        user_id: str = Depends(get_read_write_user_id)):
-    """Serve file content directly with proper content type."""
-
-    # Verify user access
+async def serve_file(
+    key: str,
+    sess: BucketSession = Depends(get_bucket_session),
+    user_id: str = Depends(get_read_write_user_id),
+):
+    """
+    Generiert eine presigned MinIO-URL und redirected (307) den Browser dorthin.
+    FastAPI überträgt keine Bytes – MinIO liefert das Bild direkt über nginx (/minio/).
+    """
     verify_user_access(key, user_id)
-
-    # Get file info to determine content type
-    file_info = await get_file_info(sess, key)
-
-    # Get file bytes
-    file_bytes = await get_file(sess, key)
-
-    # Return file with proper content type
-    return Response(
-        content=file_bytes,
-        media_type=file_info.get('content_type', 'application/octet-stream'),
-        headers={
-            'Cache-Control': 'public, max-age=3600',  # Cache for 1 hour
-        }
-    )
+    result = await generate_signed_get_url(sess, key, minutes=60)
+    return RedirectResponse(url=result["signed_url"], status_code=307)
 
 
 @router.get("/info/{key:path}")

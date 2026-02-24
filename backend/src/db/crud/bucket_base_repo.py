@@ -266,6 +266,25 @@ async def make_file_public(
     return file_info
 
 
+def _presigned_url_for_browser(internal_url: str) -> str:
+    """
+    Schreibt eine intern generierte presigned URL (z. B. http://minio:9000/...)
+    auf den nginx-Proxy-Pfad um (Standard: /minio/...).
+
+    Nginx muss den Request an minio:9000 mit 'Host: minio:9000' weiterleiten,
+    damit MinIO die Signatur korrekt verifizieren kann.
+
+    Konfigurierbar via:
+      MINIO_ENDPOINT   – interner Hostname:Port  (Default: localhost:9000)
+      MINIO_PROXY_PATH – nginx-Pfad-Prefix       (Default: /minio)
+    """
+    endpoint = os.getenv("MINIO_ENDPOINT", "localhost:9000")
+    if not endpoint.startswith(("http://", "https://")):
+        endpoint = "http://" + endpoint
+    proxy_path = os.getenv("MINIO_PROXY_PATH", "/minio")
+    return internal_url.replace(endpoint, proxy_path, 1)
+
+
 async def generate_signed_get_url(
     sess: BucketSession,
     key: str,
@@ -273,6 +292,8 @@ async def generate_signed_get_url(
 ) -> Dict[str, Any]:
     """
     Erzeugt eine presigned GET-URL (Standard: 60 Minuten gültig).
+    Die zurückgegebene URL zeigt auf den nginx-Proxy-Pfad (/minio/...),
+    nicht direkt auf minio:9000, damit Browser sie erreichen können.
     """
     # Prüfe ob Datei existiert
     file_info = await get_file_info(sess, key)
@@ -284,6 +305,8 @@ async def generate_signed_get_url(
             Params={"Bucket": sess.bucket_name, "Key": key},
             ExpiresIn=minutes * 60,
         )
+        # Vom internen Docker-Hostname (minio:9000) auf nginx-Proxy-Pfad umschreiben
+        url = _presigned_url_for_browser(url)
         file_info["signed_url"] = url
         file_info["expires_in_minutes"] = minutes
         file_info["status"] = "signed_url_generated"
