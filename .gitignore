@@ -231,10 +231,6 @@ checkpoints/
 .env*
 !.env.example
 *key.json
-.firebase/
-.firebase-tools
-firebase-debug.log
-firebase-deployer-key.json
 service-key.json
 
 
@@ -270,3 +266,4 @@ mobile/.metro-health-check*
 
 
 .claude/
+users/

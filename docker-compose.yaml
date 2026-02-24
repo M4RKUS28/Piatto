@@ -1,0 +1,153 @@
+# ============================================================
+# Piatto – Docker Compose LOCAL DEV
+# Baut alle Images lokal aus den Dockerfiles.
+# Services: db (MySQL), minio (Object Storage), backend (FastAPI), frontend (Nginx)
+#
+# Start:  docker compose up --build
+# Stop:   docker compose down
+#
+# Für Produktion: docker compose -f docker-compose.prod.yaml up -d
+# ============================================================
+
+services:
+  # ----------------------------------------------------------
+  # MySQL Datenbank
+  # ----------------------------------------------------------
+  db:
+    image: mysql:8.4
+    container_name: piatto-db
+    restart: unless-stopped
+    environment:
+      MYSQL_ROOT_PASSWORD: ${DB_ROOT_PASSWORD}
+      MYSQL_DATABASE: ${DB_NAME}
+      MYSQL_USER: ${DB_USER}
+      MYSQL_PASSWORD: ${DB_PASSWORD}
+    volumes:
+      - mysql_data:/var/lib/mysql
+    networks:
+      - piatto-internal
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "mysqladmin",
+          "ping",
+          "-h",
+          "localhost",
+          "-u",
+          "root",
+          "-p${DB_ROOT_PASSWORD}",
+        ]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 30s
+
+  # ----------------------------------------------------------
+  # MinIO – S3-kompatibler Object Storage
+  # Web-UI: http://localhost:9001  (nur lokal erreichbar)
+  # ----------------------------------------------------------
+  minio:
+    image: minio/minio:latest
+    container_name: piatto-minio
+    restart: unless-stopped
+    command: server /data --console-address ":9001"
+    environment:
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD}
+    volumes:
+      - minio_data:/data
+    ports:
+      - "9000:9000" # S3 API (intern vom Backend genutzt)
+      - "9001:9001" # Web-UI (für Administration)
+    networks:
+      - piatto-internal
+    healthcheck:
+      test: ["CMD", "mc", "ready", "local"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+
+  # ----------------------------------------------------------
+  # FastAPI Backend
+  # ----------------------------------------------------------
+  backend:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    container_name: piatto-backend
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      # Datenbank – überschreibt .env falls gesetzt
+      DATABASE_URL: "mysql+aiomysql://${DB_USER}:${DB_PASSWORD}@db:3306/${DB_NAME}"
+      # MinIO / S3
+      MINIO_ENDPOINT: "minio:9000"
+      MINIO_ACCESS_KEY: ${MINIO_ROOT_USER}
+      MINIO_SECRET_KEY: ${MINIO_ROOT_PASSWORD}
+      MINIO_BUCKET_NAME: ${MINIO_BUCKET_NAME:-piatto-bucket}
+      MINIO_USE_SSL: "false"
+      # Callbacks – interner Docker-Hostname nicht nötig, nginx managed das extern
+      GOOGLE_REDIRECT_URI: ${GOOGLE_REDIRECT_URI:-http://localhost/api/auth/google/callback}
+      FRONTEND_BASE_URL: ${FRONTEND_BASE_URL:-http://localhost/auth/oauth/callback}
+    networks:
+      - piatto-internal
+    depends_on:
+      db:
+        condition: service_healthy
+      minio:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8080/health"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 20s
+
+  # ----------------------------------------------------------
+  # Frontend – Nginx (Multi-Stage Build: Vite → Nginx)
+  # Served auf Port 80, proxied /api/ → backend:8080
+  # ----------------------------------------------------------
+  frontend:
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile
+    container_name: piatto-frontend
+    restart: unless-stopped
+    ports:
+      - "80:80"
+    volumes:
+      # nginx.conf live aus dem nginx/-Ordner mounten (kein Rebuild nötig bei Config-Änderungen)
+      - ./nginx/nginx.conf:/etc/nginx/conf.d/default.conf:ro
+    networks:
+      - piatto-internal
+    depends_on:
+      backend:
+        condition: service_healthy
+    healthcheck:
+      test:
+        ["CMD", "wget", "--quiet", "--tries=1", "--spider", "http://localhost/"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+
+# ----------------------------------------------------------
+# Netzwerke
+# ----------------------------------------------------------
+networks:
+  piatto-internal:
+    driver: bridge
+    # Nur das Frontend (nginx) ist nach außen exponiert (Port 80).
+    # DB und MinIO S3-API sind nur intern erreichbar.
+
+# ----------------------------------------------------------
+# Volumes
+# ----------------------------------------------------------
+volumes:
+  mysql_data:
+    driver: local
+  minio_data:
+    driver: local

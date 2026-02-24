@@ -2,11 +2,11 @@ import os
 import logging
 import uuid
 import mimetypes
-from datetime import datetime, timedelta
+from datetime import datetime
 from typing import List, Optional, Dict, Any
 
 from fastapi import HTTPException
-from google.cloud.storage import Blob
+from botocore.exceptions import ClientError
 
 from ..bucket_session import BucketSession, BucketEngine
 
@@ -93,7 +93,7 @@ async def upload_file(
 ) -> Dict[str, Any]:
     """
     Lädt eine Datei hoch und speichert sie mit generiertem Key.
-    
+
     Returns:
         Dict mit:
         - key: Storage-Key (UUID-basiert)
@@ -113,28 +113,30 @@ async def upload_file(
 
     _validate_upload_inputs(content_type, size)
 
-    # Generiere eindeutigen Key
     key = _generate_storage_key(user_id, category, original_filename)
-    blob: Blob = sess.bucket.blob(key)
+    uploaded_at = datetime.utcnow().isoformat()
 
-    # Metadata setzen
-    blob.metadata = {
+    metadata = {
         "original_filename": original_filename,
         "category": category,
-        "uploaded_at": datetime.utcnow().isoformat()
+        "uploaded_at": uploaded_at,
     }
 
-    logger.info("GCS upload -> gs://%s/%s (%d bytes, %s)", sess.bucket.name, key, size, content_type)
+    logger.info("S3 upload -> s3://%s/%s (%d bytes, %s)", sess.bucket_name, key, size, content_type)
 
     try:
         await BucketEngine._retry(
-            blob.upload_from_filename,
+            sess.client.upload_file,
             tmp_path,
-            content_type=content_type,
-            timeout=sess.timeout,
+            sess.bucket_name,
+            key,
+            ExtraArgs={
+                "ContentType": content_type or "application/octet-stream",
+                "Metadata": metadata,
+            },
         )
-    except Exception as e:
-        logger.exception("Upload failed for gs://%s/%s: %s", sess.bucket.name, key, e)
+    except ClientError as e:
+        logger.exception("Upload failed for s3://%s/%s: %s", sess.bucket_name, key, e)
         raise HTTPException(status_code=500, detail="Upload failed") from e
 
     return {
@@ -143,7 +145,7 @@ async def upload_file(
         "content_type": content_type,
         "size": size,
         "category": category,
-        "uploaded_at": blob.metadata["uploaded_at"],
+        "uploaded_at": uploaded_at,
         "status": "uploaded",
     }
 
@@ -152,28 +154,28 @@ async def get_file_info(sess: BucketSession, key: str) -> Dict[str, Any]:
     """
     Holt File-Informationen inkl. Metadata.
     """
-    from google.api_core import exceptions as gapi_exc
-    
-    blob = sess.bucket.blob(key)
-    
     try:
-        # Blob neu laden um Metadata zu holen
-        await BucketEngine._retry(blob.reload, timeout=sess.timeout)
-    except gapi_exc.NotFound:
-        # Expected: File doesn't exist - no error log
-        raise HTTPException(status_code=404, detail="File not found")
-    except Exception as e:
-        logger.error("Failed to get file info for gs://%s/%s: %s", sess.bucket.name, key, e)
+        response = await BucketEngine._retry(
+            sess.client.head_object,
+            Bucket=sess.bucket_name,
+            Key=key,
+        )
+    except ClientError as e:
+        code = int(e.response["Error"]["Code"])
+        if code == 404:
+            raise HTTPException(status_code=404, detail="File not found")
+        logger.error("Failed to get file info for s3://%s/%s: %s", sess.bucket_name, key, e)
         raise HTTPException(status_code=500, detail="Failed to get file info") from e
-    
+
+    meta = response.get("Metadata", {})
     return {
         "key": key,
-        "original_filename": blob.metadata.get("original_filename", "unknown") if blob.metadata else "unknown",
-        "content_type": blob.content_type,
-        "size": blob.size,
-        "category": blob.metadata.get("category", "uncategorized") if blob.metadata else "uncategorized",
-        "uploaded_at": blob.metadata.get("uploaded_at") if blob.metadata else None,
-        "public_url": blob.public_url if blob.public_url else None,
+        "original_filename": meta.get("original_filename", "unknown"),
+        "content_type": response.get("ContentType"),
+        "size": response.get("ContentLength"),
+        "category": meta.get("category", "uncategorized"),
+        "uploaded_at": meta.get("uploaded_at"),
+        "public_url": None,  # MinIO-URLs werden über presigned URLs oder eigenen Endpoint gehandhabt
         "status": "exists",
     }
 
@@ -181,79 +183,57 @@ async def get_file_info(sess: BucketSession, key: str) -> Dict[str, Any]:
 async def get_file(sess: BucketSession, key: str) -> bytes:
     """
     Lädt den kompletten Dateiinhalt als bytes herunter.
-    
-    Args:
-        sess: BucketSession
-        key: Storage-Key der Datei
-        
-    Returns:
-        bytes: Dateiinhalt
-        
-    Raises:
-        HTTPException: 404 wenn Datei nicht gefunden, 500 bei anderen Fehlern
     """
-    from google.api_core import exceptions as gapi_exc
-    
-    blob = sess.bucket.blob(key)
-    
     try:
-        # Prüfe ob Datei existiert
-        exists = await BucketEngine._retry(blob.exists, timeout=sess.timeout)
-        if not exists:
-            raise HTTPException(status_code=404, detail="File not found")
-        
-        # Lade Dateiinhalt herunter
-        content = await BucketEngine._retry(blob.download_as_bytes, timeout=sess.timeout)
-        logger.info("Downloaded file gs://%s/%s (%d bytes)", sess.bucket.name, key, len(content))
+        response = await BucketEngine._retry(
+            sess.client.get_object,
+            Bucket=sess.bucket_name,
+            Key=key,
+        )
+        content = await BucketEngine._run_blocking(response["Body"].read)
+        logger.info("Downloaded file s3://%s/%s (%d bytes)", sess.bucket_name, key, len(content))
         return content
-        
-    except gapi_exc.NotFound:
-        raise HTTPException(status_code=404, detail="File not found")
+    except ClientError as e:
+        code = int(e.response["Error"]["Code"])
+        if code == 404:
+            raise HTTPException(status_code=404, detail="File not found")
+        logger.error("Download failed for s3://%s/%s: %s", sess.bucket_name, key, e)
+        raise HTTPException(status_code=500, detail="Download failed") from e
     except HTTPException:
-        # Re-raise unsere eigenen HTTPExceptions
         raise
     except Exception as e:
-        logger.error("Download failed for gs://%s/%s: %s", sess.bucket.name, key, e)
+        logger.error("Download failed for s3://%s/%s: %s", sess.bucket_name, key, e)
         raise HTTPException(status_code=500, detail="Download failed") from e
 
 
 async def make_file_public(sess: BucketSession, key: str) -> Dict[str, Any]:
     """
-    Setzt die einzelne Datei öffentlich (Fine-grained ACL).
-    Der Bucket selbst bleibt privat, nur diese Datei wird für allUsers lesbar.
+    Setzt die einzelne Datei öffentlich über eine ACL (canned: public-read).
+    Nur sinnvoll wenn der MinIO-Bucket Fine-Grained ACLs unterstützt.
+    Alternativ: generate_signed_get_url für temporäre öffentliche URLs.
     """
-    from google.api_core import exceptions as gapi_exc
-    
-    blob = sess.bucket.blob(key)
-
-    try:
-        exists = await BucketEngine._retry(blob.exists, timeout=sess.timeout)
-    except Exception as e:
-        logger.error("Failed to check file existence for gs://%s/%s: %s", sess.bucket.name, key, e)
-        raise HTTPException(status_code=500, detail="Failed to check file existence") from e
-        
-    if not exists:
-        raise HTTPException(status_code=404, detail="File not found")
-
-    try:
-        # Setze ACL für diese Datei auf public-read
-        await BucketEngine._retry(blob.make_public, timeout=sess.timeout)
-        logger.info("File made public: gs://%s/%s", sess.bucket.name, key)
-    except gapi_exc.BadRequest as e:
-        # z.B. Uniform Bucket-Level Access enabled
-        logger.warning("Cannot make file public (probably uniform bucket-level access): %s", e)
-        raise HTTPException(status_code=400, detail="Cannot make file public. Check bucket access settings.") from e
-    except Exception as e:
-        logger.error("make_public failed for gs://%s/%s: %s", sess.bucket.name, key, e)
-        raise HTTPException(status_code=500, detail="Failed to make file public") from e
-
-    # Metadata laden
+    # Prüfe ob Datei existiert
     file_info = await get_file_info(sess, key)
-    
-    # Public URL generieren
-    file_info["public_url"] = f"https://storage.googleapis.com/{sess.bucket.name}/{key}"
+
+    try:
+        await BucketEngine._retry(
+            sess.client.put_object_acl,
+            Bucket=sess.bucket_name,
+            Key=key,
+            ACL="public-read",
+        )
+        logger.info("File made public: s3://%s/%s", sess.bucket_name, key)
+    except ClientError as e:
+        logger.warning("Cannot make file public: %s", e)
+        raise HTTPException(status_code=400, detail="Cannot make file public. Check bucket ACL settings.") from e
+
+    # Öffentliche URL konstruieren (MinIO-Endpoint)
+    endpoint = os.getenv("MINIO_ENDPOINT", "localhost:9000")
+    if not endpoint.startswith(("http://", "https://")):
+        use_ssl = os.getenv("MINIO_USE_SSL", "false").lower() == "true"
+        endpoint = ("https://" if use_ssl else "http://") + endpoint
+    file_info["public_url"] = f"{endpoint}/{sess.bucket_name}/{key}"
     file_info["status"] = "public"
-    
     return file_info
 
 
@@ -263,37 +243,24 @@ async def generate_signed_get_url(
     minutes: int = 60,
 ) -> Dict[str, Any]:
     """
-    Erzeugt eine v4 signed GET-URL (Standard: 60 Minuten gültig).
+    Erzeugt eine presigned GET-URL (Standard: 60 Minuten gültig).
     """
-    from google.api_core import exceptions as gapi_exc
-    
-    blob = sess.bucket.blob(key)
+    # Prüfe ob Datei existiert
+    file_info = await get_file_info(sess, key)
 
     try:
-        exists = await BucketEngine._retry(blob.exists, timeout=sess.timeout)
-    except Exception as e:
-        logger.error("Failed to check file existence for gs://%s/%s: %s", sess.bucket.name, key, e)
-        raise HTTPException(status_code=500, detail="Failed to check file existence") from e
-        
-    if not exists:
-        raise HTTPException(status_code=404, detail="File not found")
-
-    try:
-        url = await BucketEngine._retry(
-            blob.generate_signed_url,
-            version="v4",
-            expiration=timedelta(minutes=minutes),
-            method="GET",
+        url = await BucketEngine._run_blocking(
+            sess.client.generate_presigned_url,
+            "get_object",
+            Params={"Bucket": sess.bucket_name, "Key": key},
+            ExpiresIn=minutes * 60,
         )
-        
-        file_info = await get_file_info(sess, key)
         file_info["signed_url"] = url
         file_info["expires_in_minutes"] = minutes
         file_info["status"] = "signed_url_generated"
-        
         return file_info
-    except Exception as e:
-        logger.error("signed GET url failed for gs://%s/%s: %s", sess.bucket.name, key, e)
+    except ClientError as e:
+        logger.error("presigned GET url failed for s3://%s/%s: %s", sess.bucket_name, key, e)
         raise HTTPException(status_code=500, detail="Failed to generate signed URL") from e
 
 
@@ -306,36 +273,29 @@ async def generate_signed_put_url(
     minutes: int = 15,
 ) -> Dict[str, Any]:
     """
-    Erzeugt eine v4 signed PUT-URL, damit das Frontend direkt zu GCS hochladen kann.
-    
-    WICHTIG: Client muss beim PUT die Headers setzen:
+    Erzeugt eine presigned PUT-URL, damit das Frontend direkt zu MinIO/S3 hochladen kann.
+
+    WICHTIG: Client muss beim PUT den Header setzen:
     - Content-Type: <gleicher content_type wie hier>
-    - x-goog-meta-original_filename: <original_filename>
-    - x-goog-meta-category: <category>
-    - x-goog-meta-uploaded_at: <timestamp>
-    
-    Returns:
-        Dict mit key, signed_url, headers (die der Client setzen muss)
     """
     if content_type not in ALLOWED_MIME:
         raise HTTPException(status_code=415, detail=f"Unsupported MIME type: {content_type}")
 
-    # Generiere Key vorab
     key = _generate_storage_key(user_id, category, original_filename)
-    blob = sess.bucket.blob(key)
-    
-    # Metadata für den Client (muss als x-goog-meta-* Header gesetzt werden)
     uploaded_at = datetime.utcnow().isoformat()
 
     try:
-        url = await BucketEngine._retry(
-            blob.generate_signed_url,
-            version="v4",
-            expiration=timedelta(minutes=minutes),
-            method="PUT",
-            content_type=content_type,
+        url = await BucketEngine._run_blocking(
+            sess.client.generate_presigned_url,
+            "put_object",
+            Params={
+                "Bucket": sess.bucket_name,
+                "Key": key,
+                "ContentType": content_type,
+            },
+            ExpiresIn=minutes * 60,
         )
-        
+
         return {
             "key": key,
             "signed_url": url,
@@ -345,17 +305,13 @@ async def generate_signed_put_url(
             "original_filename": original_filename,
             "category": category,
             "uploaded_at": uploaded_at,
-            # Headers die der Client beim PUT setzen MUSS
             "required_headers": {
                 "Content-Type": content_type,
-                "x-goog-meta-original_filename": original_filename,
-                "x-goog-meta-category": category,
-                "x-goog-meta-uploaded_at": uploaded_at,
             },
             "status": "upload_url_generated",
         }
-    except Exception as e:
-        logger.error("signed PUT url failed for gs://%s/%s: %s", sess.bucket.name, key, e)
+    except ClientError as e:
+        logger.error("presigned PUT url failed for s3://%s/%s: %s", sess.bucket_name, key, e)
         raise HTTPException(status_code=500, detail="Failed to generate upload URL") from e
 
 
@@ -363,25 +319,24 @@ async def delete_file(sess: BucketSession, key: str) -> Dict[str, Any]:
     """
     Löscht eine Datei anhand des Keys.
     """
-    from google.api_core import exceptions as gapi_exc
-    
-    blob = sess.bucket.blob(key)
+    # Hole Info vor dem Löschen (wirft 404 wenn nicht existent)
+    file_info = await get_file_info(sess, key)
+
     try:
-        # Hole Info vor dem Löschen (wirft 404 wenn nicht existent)
-        file_info = await get_file_info(sess, key)
-        
-        await BucketEngine._retry(blob.delete, timeout=sess.timeout)
-        
+        await BucketEngine._retry(
+            sess.client.delete_object,
+            Bucket=sess.bucket_name,
+            Key=key,
+        )
         file_info["status"] = "deleted"
         return file_info
     except HTTPException:
-        # 404 from get_file_info - re-raise
         raise
-    except gapi_exc.NotFound:
-        # File already deleted
-        raise HTTPException(status_code=404, detail="File not found")
-    except Exception as e:
-        logger.error("Delete failed for gs://%s/%s: %s", sess.bucket.name, key, e)
+    except ClientError as e:
+        code = int(e.response["Error"]["Code"])
+        if code == 404:
+            raise HTTPException(status_code=404, detail="File not found")
+        logger.error("Delete failed for s3://%s/%s: %s", sess.bucket_name, key, e)
         raise HTTPException(status_code=500, detail="Delete failed") from e
 
 
@@ -389,71 +344,73 @@ async def file_exists(sess: BucketSession, key: str) -> Dict[str, Any]:
     """
     Prüft ob Datei existiert und gibt Info zurück.
     """
-    blob = sess.bucket.blob(key)
     try:
-        exists = await BucketEngine._retry(blob.exists, timeout=sess.timeout)
-        
-        if exists:
-            return await get_file_info(sess, key)
-        else:
+        return await get_file_info(sess, key)
+    except HTTPException as e:
+        if e.status_code == 404:
             return {
                 "key": key,
                 "exists": False,
                 "status": "not_found",
             }
-    except Exception as e:
-        logger.error("Exists check failed for gs://%s/%s: %s", sess.bucket.name, key, e)
-        raise HTTPException(status_code=500, detail="Exists check failed") from e
+        raise
 
 
 async def list_files(
-    sess: BucketSession, 
-    user_id: str, 
+    sess: BucketSession,
+    user_id: str,
     category: Optional[str] = None,
     date_prefix: Optional[str] = None,
     max_results: int = 1000
 ) -> List[Dict[str, Any]]:
     """
     Listet Dateien eines Users auf, optional gefiltert nach Kategorie und/oder Datum.
-    
-    Args:
-        user_id: User ID
-        category: Optional - filtert nach Kategorie (z.B. "recipes", "images")
-        date_prefix: Optional - filtert nach Datum-Prefix (z.B. "01-10-2025" oder "01-10")
-        max_results: Max. Anzahl Ergebnisse
-        
-    Returns:
-        Liste von File-Info Dicts
     """
-    # Prefix aufbauen
     if category and date_prefix:
         pre = f"users/{user_id}/{category}/{date_prefix}"
     elif category:
         pre = f"users/{user_id}/{category}/"
     else:
         pre = f"users/{user_id}/"
-    
+
     try:
-        # list_blobs ist sync-Iterator → in Thread ausführen
-        def _list_blobs():
-            blobs = sess.client.list_blobs(sess.bucket, prefix=pre, max_results=max_results)
+        def _list_objects():
             result = []
-            for b in blobs:
-                result.append({
-                    "key": b.name,
-                    "original_filename": b.metadata.get("original_filename", "unknown") if b.metadata else "unknown",
-                    "content_type": b.content_type,
-                    "size": b.size,
-                    "category": b.metadata.get("category", "uncategorized") if b.metadata else "uncategorized",
-                    "uploaded_at": b.metadata.get("uploaded_at") if b.metadata else None,
-                    "status": "exists",
-                })
+            paginator = sess.client.get_paginator("list_objects_v2")
+            pages = paginator.paginate(
+                Bucket=sess.bucket_name,
+                Prefix=pre,
+                PaginationConfig={"MaxItems": max_results},
+            )
+            for page in pages:
+                for obj in page.get("Contents", []):
+                    key = obj["Key"]
+                    # Hole Metadata via head_object (list liefert keine user metadata)
+                    try:
+                        head = sess.client.head_object(Bucket=sess.bucket_name, Key=key)
+                        meta = head.get("Metadata", {})
+                        content_type = head.get("ContentType")
+                        size = head.get("ContentLength")
+                    except ClientError:
+                        meta = {}
+                        content_type = None
+                        size = obj.get("Size")
+
+                    result.append({
+                        "key": key,
+                        "original_filename": meta.get("original_filename", "unknown"),
+                        "content_type": content_type,
+                        "size": size,
+                        "category": meta.get("category", "uncategorized"),
+                        "uploaded_at": meta.get("uploaded_at"),
+                        "status": "exists",
+                    })
             return result
-        
-        files = await BucketEngine._run_blocking(_list_blobs)
+
+        files = await BucketEngine._run_blocking(_list_objects)
         return files
-    except Exception as e:
-        logger.error("List files failed under gs://%s/%s: %s", sess.bucket.name, pre, e)
+    except ClientError as e:
+        logger.error("List files failed under s3://%s/%s: %s", sess.bucket_name, pre, e)
         raise HTTPException(status_code=500, detail="List files failed") from e
 
 
@@ -467,17 +424,6 @@ async def save_image_bytes(
 ) -> Dict[str, Any]:
     """
     Speichert ein Bild direkt aus Bytes im Bucket.
-
-    Args:
-        sess: BucketSession
-        user_id: User ID, Teil des Storage-Key
-        category: Datei-Kategorie (z.B. "images")
-        image_bytes: Bilddaten als Bytes
-        original_filename: Originaler Dateiname zur Metadaten-Referenz
-        content_type: Optionaler MIME-Type (wird sonst aus Dateinamen abgeleitet)
-
-    Returns:
-        Dict mit Upload-Informationen analog zu upload_file
     """
     if not isinstance(image_bytes, (bytes, bytearray)):
         raise HTTPException(status_code=400, detail="image_bytes must be bytes-like")
@@ -490,25 +436,30 @@ async def save_image_bytes(
     _validate_upload_inputs(resolved_content_type, size)
 
     key = _generate_storage_key(user_id, category, original_filename)
-    blob: Blob = sess.bucket.blob(key)
+    uploaded_at = datetime.utcnow().isoformat()
 
-    blob.metadata = {
+    metadata = {
         "original_filename": original_filename,
         "category": category,
-        "uploaded_at": datetime.utcnow().isoformat(),
+        "uploaded_at": uploaded_at,
     }
 
-    logger.info("GCS upload (bytes) -> gs://%s/%s (%d bytes, %s)", sess.bucket.name, key, size, resolved_content_type)
+    logger.info("S3 upload (bytes) -> s3://%s/%s (%d bytes, %s)", sess.bucket_name, key, size, resolved_content_type)
 
+    import io
     try:
         await BucketEngine._retry(
-            blob.upload_from_string,
-            bytes(image_bytes),
-            content_type=resolved_content_type,
-            timeout=sess.timeout,
+            sess.client.upload_fileobj,
+            io.BytesIO(bytes(image_bytes)),
+            sess.bucket_name,
+            key,
+            ExtraArgs={
+                "ContentType": resolved_content_type,
+                "Metadata": metadata,
+            },
         )
-    except Exception as e:
-        logger.exception("Upload (bytes) failed for gs://%s/%s: %s", sess.bucket.name, key, e)
+    except ClientError as e:
+        logger.exception("Upload (bytes) failed for s3://%s/%s: %s", sess.bucket_name, key, e)
         raise HTTPException(status_code=500, detail="Upload failed") from e
 
     return {
@@ -517,6 +468,6 @@ async def save_image_bytes(
         "content_type": resolved_content_type,
         "size": size,
         "category": category,
-        "uploaded_at": blob.metadata["uploaded_at"],
+        "uploaded_at": uploaded_at,
         "status": "uploaded",
     }

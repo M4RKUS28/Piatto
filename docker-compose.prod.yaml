@@ -1,0 +1,154 @@
+# ============================================================
+# Piatto – Docker Compose PRODUCTION
+# Zieht fertige Images von DockerHub.
+# Watchtower aktualisiert Container automatisch bei neuen Images.
+#
+# Voraussetzung: DOCKERHUB_USERNAME in .env gesetzt
+# Start: docker compose -f docker-compose.prod.yaml up -d
+# ============================================================
+
+services:
+
+  # ----------------------------------------------------------
+  # MySQL Datenbank
+  # ----------------------------------------------------------
+  db:
+    image: mysql:8.4
+    container_name: piatto-db
+    restart: unless-stopped
+    environment:
+      MYSQL_ROOT_PASSWORD: ${DB_ROOT_PASSWORD}
+      MYSQL_DATABASE: ${DB_NAME}
+      MYSQL_USER: ${DB_USER}
+      MYSQL_PASSWORD: ${DB_PASSWORD}
+    volumes:
+      - mysql_data:/var/lib/mysql
+    networks:
+      - piatto-internal
+    healthcheck:
+      test: ["CMD", "mysqladmin", "ping", "-h", "localhost", "-u", "root", "-p${DB_ROOT_PASSWORD}"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 30s
+
+  # ----------------------------------------------------------
+  # MinIO – S3-kompatibler Object Storage
+  # ----------------------------------------------------------
+  minio:
+    image: minio/minio:latest
+    container_name: piatto-minio
+    restart: unless-stopped
+    command: server /data --console-address ":9001"
+    environment:
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD}
+    volumes:
+      - minio_data:/data
+    ports:
+      - "9001:9001"   # Web-UI (für Administration – nicht nach außen exponieren in prod!)
+    networks:
+      - piatto-internal
+    healthcheck:
+      test: ["CMD", "mc", "ready", "local"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+
+  # ----------------------------------------------------------
+  # FastAPI Backend – Image von DockerHub
+  # ----------------------------------------------------------
+  backend:
+    image: ${DOCKERHUB_USERNAME}/piatto-backend:latest
+    container_name: piatto-backend
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      DATABASE_URL: "mysql+aiomysql://${DB_USER}:${DB_PASSWORD}@db:3306/${DB_NAME}"
+      MINIO_ENDPOINT: "minio:9000"
+      MINIO_ACCESS_KEY: ${MINIO_ROOT_USER}
+      MINIO_SECRET_KEY: ${MINIO_ROOT_PASSWORD}
+      MINIO_BUCKET_NAME: ${MINIO_BUCKET_NAME:-piatto-bucket}
+      MINIO_USE_SSL: "false"
+      GOOGLE_REDIRECT_URI: ${GOOGLE_REDIRECT_URI}
+      FRONTEND_BASE_URL: ${FRONTEND_BASE_URL}
+    networks:
+      - piatto-internal
+    depends_on:
+      db:
+        condition: service_healthy
+      minio:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8080/health"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 20s
+    labels:
+      - "com.centurylinklabs.watchtower.enable=true"
+
+  # ----------------------------------------------------------
+  # Frontend – Nginx Image von DockerHub
+  # Served auf Port 80, proxied /api/ → backend:8080
+  # ----------------------------------------------------------
+  frontend:
+    image: ${DOCKERHUB_USERNAME}/piatto-frontend:latest
+    container_name: piatto-frontend
+    restart: unless-stopped
+    ports:
+      - "80:80"
+    volumes:
+      - ./nginx/nginx.conf:/etc/nginx/conf.d/default.conf:ro
+    networks:
+      - piatto-internal
+    depends_on:
+      backend:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "wget", "--quiet", "--tries=1", "--spider", "http://localhost/"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+    labels:
+      - "com.centurylinklabs.watchtower.enable=true"
+
+  # ----------------------------------------------------------
+  # Watchtower – automatisches Container-Update bei neuem Image
+  # Prüft alle 5 Minuten auf neue Images für alle gelabelten Container.
+  # ----------------------------------------------------------
+  watchtower:
+    image: containrrr/watchtower:latest
+    container_name: piatto-watchtower
+    restart: unless-stopped
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+    environment:
+      WATCHTOWER_CLEANUP: "true"          # Alte Images nach Update löschen
+      WATCHTOWER_POLL_INTERVAL: "300"     # 5 Minuten
+      WATCHTOWER_LABEL_ENABLE: "true"     # Nur Container mit Label aktualisieren
+      WATCHTOWER_INCLUDE_STOPPED: "false"
+      # Optional: DockerHub Login für private Images
+      REPO_USER: ${DOCKERHUB_USERNAME}
+      REPO_PASS: ${DOCKERHUB_TOKEN}
+    networks:
+      - piatto-internal
+
+# ----------------------------------------------------------
+# Netzwerke
+# ----------------------------------------------------------
+networks:
+  piatto-internal:
+    driver: bridge
+
+# ----------------------------------------------------------
+# Volumes
+# ----------------------------------------------------------
+volumes:
+  mysql_data:
+    driver: local
+  minio_data:
+    driver: local

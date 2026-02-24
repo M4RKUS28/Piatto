@@ -1,74 +1,126 @@
+"""
+MinIO / S3-kompatibler Object Storage Session Manager.
+
+Ersetzt die frühere Google Cloud Storage (GCS) Implementierung.
+Nutzt boto3 mit dem S3-kompatiblen MinIO-API.
+Die Schnittstelle (BucketSession, BucketEngine, get_bucket_session, get_async_bucket_session)
+bleibt identisch, damit consumer-Code keine Änderungen benötigt.
+"""
 import os
-import time
 import logging
 import asyncio
 from dataclasses import dataclass
 from typing import Optional, Callable
 from contextlib import asynccontextmanager
 
-from google.cloud import storage
-from google.auth.credentials import Credentials
-from google.api_core import exceptions as gapi_exc
+import boto3
+from botocore.client import Config
+from botocore.exceptions import BotoCoreError, ClientError
 
 logger = logging.getLogger(__name__)
 
 DEFAULT_MAX_RETRIES = 5
 DEFAULT_INITIAL_BACKOFF = 1.0  # seconds
-DEFAULT_TIMEOUT = 30.0  # per request
+DEFAULT_TIMEOUT = 30.0         # per request
+
+# Botocore retryable HTTP status codes
+_RETRYABLE_STATUS = {500, 502, 503, 504}
+
 
 @dataclass(slots=True)
 class BucketSession:
-    client: storage.Client
-    bucket: storage.Bucket
+    """Leichtgewichtige Session analog zur alten GCS-BucketSession."""
+    client: object        # boto3 S3 client
+    bucket_name: str
     timeout: float
 
+
 class BucketEngine:
-    """Singleton-ähnliche Engine (wie SQLAlchemy AsyncEngine) für Google Cloud Storage."""
+    """
+    Singleton-ähnliche Engine für MinIO/S3 (boto3).
+    Analog zur früheren GCS-BucketEngine.
+    """
 
     def __init__(
         self,
         bucket_name: str,
         timeout: float = DEFAULT_TIMEOUT,
-        project: Optional[str] = None,
-        credentials: Optional[Credentials] = None,
+        endpoint_url: Optional[str] = None,
+        access_key: Optional[str] = None,
+        secret_key: Optional[str] = None,
+        use_ssl: bool = False,
+        region: str = "us-east-1",
     ) -> None:
         self._bucket_name = bucket_name
         self._timeout = timeout
-        self._project = project
-        self._credentials = credentials
-        self._client: Optional[storage.Client] = None
-        self._bucket: Optional[storage.Bucket] = None
+        self._endpoint_url = endpoint_url
+        self._access_key = access_key
+        self._secret_key = secret_key
+        self._use_ssl = use_ssl
+        self._region = region
+        self._client = None
         self._lock = asyncio.Lock()
 
     async def start(self) -> None:
-        """Initialisiert Client & Bucket (idempotent)."""
-        if self._client and self._bucket:
+        """Initialisiert boto3-Client und stellt sicher, dass der Bucket existiert (idempotent)."""
+        if self._client is not None:
             return
         async with self._lock:
-            if self._client and self._bucket:
+            if self._client is not None:
                 return
 
-            # Lokale Dev mit Keyfile, sonst Metadata/ADC in Cloud Run
-            keyfile = os.getenv("GOOGLE_APPLICATION_CREDENTIALS")
-            if keyfile:
-                logger.info("GCS: using service account keyfile at %s", keyfile)
-                self._client = storage.Client.from_service_account_json(keyfile, project=self._project)
-            else:
-                logger.info("GCS: using Application Default Credentials (Cloud Run)")
-                self._client = storage.Client(project=self._project, credentials=self._credentials)
+            # Konfiguration aus Env-Vars oder Konstruktor-Parametern
+            endpoint = self._endpoint_url or os.getenv("MINIO_ENDPOINT", "localhost:9000")
+            if not endpoint.startswith(("http://", "https://")):
+                prefix = "https://" if self._use_ssl else "http://"
+                endpoint = prefix + endpoint
 
-            self._bucket = self._client.bucket(self._bucket_name)
-            # leichte Probe
+            access_key = self._access_key or os.getenv("MINIO_ACCESS_KEY") or os.getenv("MINIO_ROOT_USER")
+            secret_key = self._secret_key or os.getenv("MINIO_SECRET_KEY") or os.getenv("MINIO_ROOT_PASSWORD")
+            use_ssl = self._use_ssl or os.getenv("MINIO_USE_SSL", "false").lower() == "true"
+            region = self._region or os.getenv("MINIO_REGION", "us-east-1")
+
+            logger.info("S3/MinIO: connecting to %s (SSL=%s)", endpoint, use_ssl)
+
+            self._client = boto3.client(
+                "s3",
+                endpoint_url=endpoint,
+                aws_access_key_id=access_key,
+                aws_secret_access_key=secret_key,
+                region_name=region,
+                config=Config(
+                    signature_version="s3v4",
+                    connect_timeout=10,
+                    read_timeout=int(self._timeout),
+                    retries={"max_attempts": 1},  # Retry-Logik übernehmen wir selbst
+                ),
+            )
+
+            # Bucket anlegen falls nicht vorhanden
             try:
-                await self._run_blocking(lambda: self._bucket.exists(timeout=self._timeout))
-                logger.info("✅ GCS bucket '%s' ready", self._bucket_name)
-            except Exception as e:
-                logger.exception("❌ Failed to access bucket '%s': %s", self._bucket_name, e)
-                raise
+                await self._run_blocking(self._client.head_bucket, Bucket=self._bucket_name)
+                logger.info("✅ S3/MinIO bucket '%s' exists", self._bucket_name)
+            except ClientError as e:
+                code = int(e.response["Error"]["Code"])
+                if code == 404:
+                    logger.info("Bucket '%s' nicht gefunden – wird angelegt...", self._bucket_name)
+                    try:
+                        await self._run_blocking(self._client.create_bucket, Bucket=self._bucket_name)
+                        logger.info("✅ Bucket '%s' erstellt", self._bucket_name)
+                    except Exception as create_exc:
+                        logger.exception("❌ Fehler beim Erstellen des Buckets '%s': %s", self._bucket_name, create_exc)
+                        raise
+                else:
+                    logger.exception("❌ Fehler beim Zugriff auf Bucket '%s': %s", self._bucket_name, e)
+                    raise
 
     def session(self) -> BucketSession:
-        assert self._client and self._bucket, "BucketEngine not started. Call await engine.start() first."
-        return BucketSession(client=self._client, bucket=self._bucket, timeout=self._timeout)
+        assert self._client is not None, "BucketEngine not started. Call await engine.start() first."
+        return BucketSession(
+            client=self._client,
+            bucket_name=self._bucket_name,
+            timeout=self._timeout,
+        )
 
     # ---------- Retry Helper ----------
     @staticmethod
@@ -84,37 +136,51 @@ class BucketEngine:
         for attempt in range(1, max_retries + 1):
             try:
                 return await BucketEngine._run_blocking(fn, *args, **kwargs)
-            except (gapi_exc.TooManyRequests, gapi_exc.ServiceUnavailable, gapi_exc.InternalServerError, gapi_exc.DeadlineExceeded) as e:
+            except ClientError as e:
+                status = int(e.response.get("ResponseMetadata", {}).get("HTTPStatusCode", 0))
+                if status in _RETRYABLE_STATUS:
+                    last_exc = e
+                    logger.warning(
+                        "S3 transient error on attempt %d/%d: %s (retrying in %.1fs)",
+                        attempt, max_retries, e, backoff,
+                    )
+                    await asyncio.sleep(backoff)
+                    backoff = min(backoff * 2, 16.0)
+                else:
+                    raise e
+            except BotoCoreError as e:
                 last_exc = e
-                logger.warning("GCS transient error on attempt %d/%d: %s (retrying in %.1fs)", attempt, max_retries, e, backoff)
+                logger.warning(
+                    "BotoCoreError on attempt %d/%d: %s (retrying in %.1fs)",
+                    attempt, max_retries, e, backoff,
+                )
                 await asyncio.sleep(backoff)
                 backoff = min(backoff * 2, 16.0)
-            except (gapi_exc.NotFound, gapi_exc.PermissionDenied, gapi_exc.BadRequest) as e:
-                # Expected errors - don't retry, don't log as error
-                raise e
             except Exception as e:
                 last_exc = e
-                logger.error("GCS non-retryable error: %s", e)
+                logger.error("S3 non-retryable error: %s", e)
                 break
         raise last_exc
 
     @staticmethod
     async def _run_blocking(fn: Callable, *args, **kwargs):
-        # google-cloud-storage ist sync; in Thread ausführen
+        """boto3 ist synchron – in Thread ausführen."""
         return await asyncio.to_thread(fn, *args, **kwargs)
 
-# Global factory (optional singleton)
+
+# ---- Global Singleton ----
 _engine: Optional[BucketEngine] = None
 
-async def get_bucket_engine(bucket_name: str = "piatto-bucket") -> BucketEngine:
+
+async def get_bucket_engine(bucket_name: Optional[str] = None) -> BucketEngine:
     global _engine
     if _engine is None:
-        _engine = BucketEngine(bucket_name=bucket_name)
+        name = bucket_name or os.getenv("MINIO_BUCKET_NAME", "piatto-bucket")
+        _engine = BucketEngine(bucket_name=name)
         await _engine.start()
     return _engine
 
 
-# FastAPI Dependency: liefert pro Request eine Session
 async def get_bucket_session() -> BucketSession:
     """
     FastAPI Dependency für bucket sessions.
@@ -124,22 +190,19 @@ async def get_bucket_session() -> BucketSession:
     return engine.session()
 
 
-# Async Context Manager: für manuelle Verwendung außerhalb von FastAPI
 @asynccontextmanager
 async def get_async_bucket_session():
     """
-    Async context manager für bucket sessions.
-    Verwendung: async with get_async_bucket_session() as session:
-    
-    Im Gegensatz zu DB-Sessions gibt es hier kein commit/rollback,
-    da GCS-Operationen sofort ausgeführt werden.
+    Async Context Manager für manuelle Verwendung außerhalb von FastAPI.
+    Verwendung:
+        async with get_async_bucket_session() as session:
+            await upload_file(session, ...)
     """
     engine = await get_bucket_engine()
     session = engine.session()
     try:
         yield session
     finally:
-        # Cleanup falls nötig (aktuell keine Ressourcen zu schließen)
-        pass
+        pass  # boto3 Client hält keine offenen Verbindungen über Sessions
 
 

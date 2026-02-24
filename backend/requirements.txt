@@ -7,6 +7,8 @@ aiosqlite~=0.19.0
 psycopg2-binary~=2.9.9
 aiomysql
 
+# Object Storage – MinIO / S3-kompatibler Ersatz für google-cloud-storage
+boto3~=1.35.0
 
 pydantic[email]
 python-jose[cryptography]
@@ -24,7 +26,7 @@ deprecated~=1.2.18
 asyncio~=3.4.3
 dataclasses~=0.6
 httpx
-google-cloud-storage>=2.18.0,<3.0.0
+# google-cloud-storage nicht mehr benötigt (ersetzt durch boto3/MinIO)
 
 
 #uv~=0.7.12

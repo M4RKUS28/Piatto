@@ -13,11 +13,12 @@ RUN pip wheel --no-cache-dir --no-deps --wheel-dir /usr/src/app/wheels -r requir
 # ========== FINAL IMAGE ==========
 FROM python:3.12-slim
 
+# curl für Healthcheck
+RUN apt-get update && apt-get install -y --no-install-recommends curl \
+    && rm -rf /var/lib/apt/lists/*
+
 # Security Best Practice: non-root user
 RUN addgroup --system app && adduser --system --group app --home /home/app --shell /bin/bash
-
-# Create runtime dirs (important for Cloud SQL connector mounting later)
-RUN mkdir -p /cloudsql && chmod 777 /cloudsql
 
 WORKDIR /home/app/web
 
