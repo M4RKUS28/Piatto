@@ -5,7 +5,7 @@ from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from fastapi import FastAPI
 
 from ..db.database import get_engine, Base, get_async_db_context
-from ..db.bucket_session import get_bucket_engine
+from ..db.bucket_session import get_bucket_engine, get_public_bucket_engine
 from ..db.seed_data import seed_mock_data
 from ..config import settings
 
@@ -45,9 +45,11 @@ async def lifespan(_app: FastAPI):
         #    async with get_async_db_context() as session:
         #        await seed_mock_data(session)
         
-        # Initialize bucket engine
-        bucket_engine = await get_bucket_engine()
-        logger.info("✅ Bucket engine initialized")
+        # Initialize bucket engines (private + public)
+        await get_bucket_engine()
+        logger.info("✅ Private bucket engine initialized")
+        await get_public_bucket_engine()
+        logger.info("✅ Public bucket engine initialized")
         
         logger.info("Scheduler started.")   
 

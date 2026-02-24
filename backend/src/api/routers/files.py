@@ -4,7 +4,7 @@ import tempfile
 from fastapi import APIRouter, Depends, UploadFile, File, HTTPException, Form
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from ...db.bucket_session import get_bucket_session, BucketSession
+from ...db.bucket_session import get_bucket_session, get_public_bucket_session, BucketSession
 from ...db.crud.bucket_base_repo import (
     upload_file, make_file_public, generate_signed_get_url,
     generate_signed_put_url, delete_file, file_exists, list_files, verify_user_access,
@@ -75,6 +75,7 @@ async def upload_public(
     category: str = Form(...),
     file: UploadFile = File(...),
     sess: BucketSession = Depends(get_bucket_session),
+    pub_sess: BucketSession = Depends(get_public_bucket_session),
     current_user_id: str = Depends(get_read_write_user_id)
 ):
     """
@@ -99,8 +100,8 @@ async def upload_public(
         tmp.flush()
         tmp_path = tmp.name
     try:
-        file_info = await upload_file( sess, user_id, category, tmp_path, file.filename, file.content_type)
-        public_meta = await make_file_public(sess, file_info['key'])
+        file_info = await upload_file(sess, user_id, category, tmp_path, file.filename, file.content_type)
+        public_meta = await make_file_public(sess, pub_sess, file_info['key'])
         return public_meta['public_url']
     finally:
         try:
@@ -145,14 +146,17 @@ async def get_info(key: str, sess: BucketSession = Depends(get_bucket_session),
 
 
 @router.post("/public-url")
-async def public_url(key: str,
+async def public_url(
+    key: str,
     sess: BucketSession = Depends(get_bucket_session),
-    user_id: str = Depends(get_read_write_user_id)):
-    """Make file public and get public URL."""
+    pub_sess: BucketSession = Depends(get_public_bucket_session),
+    user_id: str = Depends(get_read_write_user_id),
+):
+    """Kopiert Datei vom privaten in den öffentlichen Bucket und gibt die public URL zurück."""
 
     # Verify user access
     verify_user_access(key, user_id)
-    return await make_file_public(sess, key)
+    return await make_file_public(sess, pub_sess, key)
 
 
 @router.post("/signed-url")

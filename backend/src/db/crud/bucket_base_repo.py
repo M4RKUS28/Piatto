@@ -206,33 +206,62 @@ async def get_file(sess: BucketSession, key: str) -> bytes:
         raise HTTPException(status_code=500, detail="Download failed") from e
 
 
-async def make_file_public(sess: BucketSession, key: str) -> Dict[str, Any]:
+async def make_file_public(
+    private_sess: BucketSession,
+    public_sess: BucketSession,
+    key: str,
+) -> Dict[str, Any]:
     """
-    Setzt die einzelne Datei öffentlich über eine ACL (canned: public-read).
-    Nur sinnvoll wenn der MinIO-Bucket Fine-Grained ACLs unterstützt.
-    Alternativ: generate_signed_get_url für temporäre öffentliche URLs.
+    Kopiert eine Datei vom privaten Bucket in den öffentlichen Bucket und gibt die
+    öffentliche URL zurück.
+
+    Parameters
+    ----------
+    private_sess : BucketSession
+        Session des privaten Buckets (Quelle).
+    public_sess : BucketSession
+        Session des öffentlichen Buckets (Ziel).
+    key : str
+        Objekt-Key (identisch in beiden Buckets).
     """
-    # Prüfe ob Datei existiert
-    file_info = await get_file_info(sess, key)
+    # Metadaten der Quelldatei lesen
+    file_info = await get_file_info(private_sess, key)
+    content_type = file_info.get("content_type", "application/octet-stream")
+
+    # Stream-Kopie: privat → öffentlich (kein kompletter Download in den Speicher nötig)
+    def _copy():
+        import io
+        resp = private_sess.client.get_object(Bucket=private_sess.bucket_name, Key=key)
+        body_stream = resp["Body"]
+        public_sess.client.upload_fileobj(
+            body_stream,
+            public_sess.bucket_name,
+            key,
+            ExtraArgs={
+                "ContentType": content_type,
+                "Metadata": file_info.get("metadata", {}),
+            },
+        )
 
     try:
-        await BucketEngine._retry(
-            sess.client.put_object_acl,
-            Bucket=sess.bucket_name,
-            Key=key,
-            ACL="public-read",
-        )
-        logger.info("File made public: s3://%s/%s", sess.bucket_name, key)
+        await BucketEngine._run_blocking(_copy)
     except ClientError as e:
-        logger.warning("Cannot make file public: %s", e)
-        raise HTTPException(status_code=400, detail="Cannot make file public. Check bucket ACL settings.") from e
+        logger.error("Copy to public bucket failed for key '%s': %s", key, e)
+        raise HTTPException(status_code=500, detail="Failed to copy file to public bucket") from e
 
-    # Öffentliche URL konstruieren (MinIO-Endpoint)
-    endpoint = os.getenv("MINIO_ENDPOINT", "localhost:9000")
+    # Öffentliche URL konstruieren
+    endpoint = (
+        os.getenv("MINIO_PUBLIC_URL")
+        or os.getenv("MINIO_ENDPOINT", "localhost:9000")
+    )
     if not endpoint.startswith(("http://", "https://")):
         use_ssl = os.getenv("MINIO_USE_SSL", "false").lower() == "true"
         endpoint = ("https://" if use_ssl else "http://") + endpoint
-    file_info["public_url"] = f"{endpoint}/{sess.bucket_name}/{key}"
+
+    public_url = f"{endpoint}/{public_sess.bucket_name}/{key}"
+    logger.info("File '%s' copied to public bucket, URL: %s", key, public_url)
+
+    file_info["public_url"] = public_url
     file_info["status"] = "public"
     return file_info
 

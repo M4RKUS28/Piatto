@@ -3,8 +3,12 @@ MinIO / S3-kompatibler Object Storage Session Manager.
 
 Ersetzt die frühere Google Cloud Storage (GCS) Implementierung.
 Nutzt boto3 mit dem S3-kompatiblen MinIO-API.
-Die Schnittstelle (BucketSession, BucketEngine, get_bucket_session, get_async_bucket_session)
-bleibt identisch, damit consumer-Code keine Änderungen benötigt.
+
+Zwei Buckets:
+  - Privat  (MINIO_BUCKET_NAME)        – kein öffentlicher Zugriff; Zugriff über signed URLs
+  - Öffentlich (MINIO_PUBLIC_BUCKET_NAME) – public-read Policy; direkt per URL erreichbar
+
+make_file_public() kopiert eine Datei vom privaten in den öffentlichen Bucket.
 """
 import os
 import logging
@@ -61,8 +65,15 @@ class BucketEngine:
         self._client = None
         self._lock = asyncio.Lock()
 
-    async def start(self) -> None:
-        """Initialisiert boto3-Client und stellt sicher, dass der Bucket existiert (idempotent)."""
+    async def start(self, public_policy: bool = False) -> None:
+        """Initialisiert boto3-Client und stellt sicher, dass der Bucket existiert (idempotent).
+
+        Parameters
+        ----------
+        public_policy:
+            True  → setzt eine public-read Bucket-Policy (öffentlicher Bucket).
+            False → keine Policy gesetzt; Zugriff nur über Credentials / signed URLs (privater Bucket).
+        """
         if self._client is not None:
             return
         async with self._lock:
@@ -113,6 +124,31 @@ class BucketEngine:
                 else:
                     logger.exception("❌ Fehler beim Zugriff auf Bucket '%s': %s", self._bucket_name, e)
                     raise
+
+            # Bucket-Policy: nur für den öffentlichen Bucket auf public-read setzen.
+            # MinIO unterstützt kein per-Object ACL; der private Bucket bleibt ohne Policy.
+            if public_policy:
+                import json as _json
+                public_read_policy = _json.dumps({
+                    "Version": "2012-10-17",
+                    "Statement": [{
+                        "Effect": "Allow",
+                        "Principal": {"AWS": ["*"]},
+                        "Action": ["s3:GetObject"],
+                        "Resource": [f"arn:aws:s3:::{self._bucket_name}/*"],
+                    }],
+                })
+                try:
+                    await self._run_blocking(
+                        self._client.put_bucket_policy,
+                        Bucket=self._bucket_name,
+                        Policy=public_read_policy,
+                    )
+                    logger.info("✅ Bucket '%s' public-read policy gesetzt", self._bucket_name)
+                except ClientError as policy_exc:
+                    logger.warning("⚠️ Bucket-Policy konnte nicht gesetzt werden: %s", policy_exc)
+            else:
+                logger.info("🔒 Bucket '%s' bleibt privat (keine öffentliche Policy)", self._bucket_name)
 
     def session(self) -> BucketSession:
         assert self._client is not None, "BucketEngine not started. Call await engine.start() first."
@@ -168,23 +204,27 @@ class BucketEngine:
         return await asyncio.to_thread(fn, *args, **kwargs)
 
 
-# ---- Global Singleton ----
-_engine: Optional[BucketEngine] = None
+# ---- Global Singletons ----
+_engine: Optional[BucketEngine] = None          # privater Bucket
+_public_engine: Optional[BucketEngine] = None   # öffentlicher Bucket
 
+
+# ---------- Privater Bucket ----------
 
 async def get_bucket_engine(bucket_name: Optional[str] = None) -> BucketEngine:
+    """Gibt die Engine für den **privaten** Bucket zurück (kein öffentlicher Zugriff)."""
     global _engine
     if _engine is None:
         name = bucket_name or os.getenv("MINIO_BUCKET_NAME", "piatto-bucket")
         _engine = BucketEngine(bucket_name=name)
-        await _engine.start()
+        await _engine.start(public_policy=False)
     return _engine
 
 
 async def get_bucket_session() -> BucketSession:
     """
-    FastAPI Dependency für bucket sessions.
-    Verwendung: bucket_session: BucketSession = Depends(get_bucket_session)
+    FastAPI Dependency für den **privaten** Bucket.
+    Verwendung: sess: BucketSession = Depends(get_bucket_session)
     """
     engine = await get_bucket_engine()
     return engine.session()
@@ -193,7 +233,7 @@ async def get_bucket_session() -> BucketSession:
 @asynccontextmanager
 async def get_async_bucket_session():
     """
-    Async Context Manager für manuelle Verwendung außerhalb von FastAPI.
+    Async Context Manager für die manuelle Verwendung des privaten Buckets außerhalb von FastAPI.
     Verwendung:
         async with get_async_bucket_session() as session:
             await upload_file(session, ...)
@@ -204,5 +244,39 @@ async def get_async_bucket_session():
         yield session
     finally:
         pass  # boto3 Client hält keine offenen Verbindungen über Sessions
+
+
+# ---------- Öffentlicher Bucket ----------
+
+async def get_public_bucket_engine(bucket_name: Optional[str] = None) -> BucketEngine:
+    """Gibt die Engine für den **öffentlichen** Bucket zurück (public-read Policy)."""
+    global _public_engine
+    if _public_engine is None:
+        name = bucket_name or os.getenv("MINIO_PUBLIC_BUCKET_NAME", "piatto-public")
+        _public_engine = BucketEngine(bucket_name=name)
+        await _public_engine.start(public_policy=True)
+    return _public_engine
+
+
+async def get_public_bucket_session() -> BucketSession:
+    """
+    FastAPI Dependency für den **öffentlichen** Bucket.
+    Verwendung: pub_sess: BucketSession = Depends(get_public_bucket_session)
+    """
+    engine = await get_public_bucket_engine()
+    return engine.session()
+
+
+@asynccontextmanager
+async def get_async_public_bucket_session():
+    """
+    Async Context Manager für die manuelle Verwendung des öffentlichen Buckets.
+    """
+    engine = await get_public_bucket_engine()
+    session = engine.session()
+    try:
+        yield session
+    finally:
+        pass
 
 
