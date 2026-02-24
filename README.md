@@ -5,7 +5,7 @@
 > **From Chaos to Culinary Excellence**  
 > Built for the **Google Cloud Run Hackathon 2025**
 
-**[Live Demo](https://piatto-cooks.com)** | **[Documentation](#documentation)** | **[Architecture](#architecture)**
+**[Live Demo](https://piatto-cooks.de)** | **[Documentation](#documentation)** | **[Architecture](#architecture)**
 
    
 ## 🥘 Overview
@@ -132,7 +132,7 @@ Built for the **Google Cloud Run Hackathon**, Piatto demonstrates:
 
 ## 🧾 API Reference
 
-- [Interactive API docs](https://piatto-cooks.com/api/docs)
+- [Interactive API docs](https://piatto-cooks.de/api/docs)
 
 
 ## 🏆 Hackathon Highlights
@@ -174,4 +174,4 @@ This project was developed for the **Google Cloud Run Hackathon 2025**.
 
 ### 🍽️ Ready to Cook Smarter?
 
-👉 [Try Piatto Live](https://piattocooks.com)
+👉 [Try Piatto Live](https://piattocooks.de)

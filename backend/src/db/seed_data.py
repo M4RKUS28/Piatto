@@ -53,7 +53,7 @@ async def _create_mock_users(session: AsyncSession) -> list[User]:
         {
             "id": "demo-user-1",
             "username": "demo_chef",
-            "email": "demo@piatto-cooks.com",
+            "email": "demo@piatto-cooks.de",
             "password": "Demo123!",
             "role": UserRole.USER,
             "theme": ThemePreference.LIGHT,
@@ -62,7 +62,7 @@ async def _create_mock_users(session: AsyncSession) -> list[User]:
         {
             "id": "demo-user-2",
             "username": "gordon_ramsay",
-            "email": "gordon@piatto-cooks.com",
+            "email": "gordon@piatto-cooks.de",
             "password": "Gordon123!",
             "role": UserRole.PLUS_USER,
             "theme": ThemePreference.DARK,
@@ -71,7 +71,7 @@ async def _create_mock_users(session: AsyncSession) -> list[User]:
         {
             "id": "admin-user",
             "username": "admin",
-            "email": "admin@piatto-cooks.com",
+            "email": "admin@piatto-cooks.de",
             "password": "Admin123!",
             "role": UserRole.ADMIN,
             "theme": ThemePreference.DARK,

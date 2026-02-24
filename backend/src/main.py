@@ -33,8 +33,8 @@ origins = [
     "http://localhost:5173",  # Vite dev server
     "http://localhost:8000",
     "http://127.0.0.1:8127",
-    "https://www.piatto-cooks.com",
-    "https://piatto-cooks.com",
+    "https://www.piatto-cooks.de",
+    "https://piatto-cooks.de",
 ]
 
 

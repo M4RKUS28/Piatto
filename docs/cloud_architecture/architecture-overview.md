@@ -17,7 +17,7 @@ Client → HTTPS → Global External HTTP(S) Load Balancer → Routing:
 
 ## Components
 
-- Domains: `piatto-cooks.com`, `www.piatto-cooks.com`
+- Domains: `piatto-cooks.de`, `www.piatto-cooks.de`
 - Project: cloud-run-hackathon-475303
 - Region: us-central1
 - Global IP: piatto-web-ip (A records → 34.8.45.221)
@@ -95,7 +95,7 @@ gcloud compute backend-services invalidate-cdn-cache piatto-frontend-service \
    |
    v
 [Global HTTPS Load Balancer]
-   |-- host: piatto-cooks.com, www.piatto-cooks.com
+   |-- host: piatto-cooks.de, www.piatto-cooks.de
    |
    |-- /api/* --------------------------> [Backend Service: fastapi-backend-service]
    |                                        |-- serverless NEG: fastapi-neg
