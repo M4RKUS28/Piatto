@@ -58,8 +58,7 @@ services:
     volumes:
       - minio_data:/data
     ports:
-      - "9000:9000" # S3 API (intern vom Backend genutzt)
-      - "9001:9001" # Web-UI (für Administration)
+      - "9001:9001" # Web-UI (für Administration, nur lokal)
     networks:
       - piatto-internal
     healthcheck:
