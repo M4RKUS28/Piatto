@@ -256,7 +256,9 @@ class AgentService:
                     steps=steps_list
                 )
             except IntegrityError as e:
-                # Recipe was deleted by another process while we were generating instructions
+                # Recipe was deleted by another process while we were generating instructions.
+                # Roll back so the context manager's commit() doesn't fail with PendingRollbackError.
+                await db.rollback()
                 logger.warning(f"Failed to save instruction steps for recipe {recipe_id}: recipe no longer exists. Error: {e}")
                 return
 
