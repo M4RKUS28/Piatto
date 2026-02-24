@@ -126,27 +126,6 @@ services:
     labels:
       - "com.centurylinklabs.watchtower.enable=true"
 
-  # ----------------------------------------------------------
-  # Watchtower – automatisches Container-Update bei neuem Image
-  # Prüft alle 5 Minuten auf neue Images für alle gelabelten Container.
-  # ----------------------------------------------------------
-  watchtower:
-    image: containrrr/watchtower:latest
-    container_name: piatto-watchtower
-    restart: unless-stopped
-    volumes:
-      - /var/run/docker.sock:/var/run/docker.sock
-    environment:
-      WATCHTOWER_CLEANUP: "true" # Alte Images nach Update löschen
-      WATCHTOWER_POLL_INTERVAL: "300" # 5 Minuten
-      WATCHTOWER_LABEL_ENABLE: "true" # Nur Container mit Label aktualisieren
-      WATCHTOWER_INCLUDE_STOPPED: "false"
-      # Optional: DockerHub Login für private Images
-      REPO_USER: ${DOCKERHUB_USERNAME}
-      REPO_PASS: ${DOCKERHUB_TOKEN}
-    networks:
-      - piatto-internal
-
 # ----------------------------------------------------------
 # Netzwerke
 # ----------------------------------------------------------
